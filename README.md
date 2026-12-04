@@ -2,16 +2,35 @@
 
 Annotate terminal output in [Rex](https://www.superlogical.com/rex), then hand all your notes to a coding agent at once.
 
-Turn on annotate mode, select a sentence, and answer **yes** / **no** / **explain this to me**, or type your own note. Do that as many times as you like, then paste every annotation into the agent's prompt as one paste:
+Agents ask several things at once and bury decisions in long replies. With rex-annotate you answer each one in place: select the sentence, pick **yes** / **no** / **explain this to me**, or type your own note. Then send every answer back in a single paste.
+
+Say your agent replies:
+
+```
+⏺ I found three ways to fix the flaky login test:
+  1. Retry the request up to 3 times.
+  2. Mock the auth server in the test.
+  3. Increase the timeout from 5s to 30s.
+  I'd go with option 2. I also bumped axios to 1.8.0 while I was in there.
+  Should I update the other 12 tests that use the same pattern?
+```
+
+You select four sentences and answer each one. `cmd+shift+enter` pastes this into the agent's prompt:
 
 ```
 Annotations on the output above:
 
-1. > the server listens on port 8080
-   no — should be 3000
-
-2. > tests passed
+1. > Mock the auth server in the test.
    yes
+
+2. > I also bumped axios to 1.8.0 while I was in there.
+   no — revert that, keep this change to the test fix
+
+3. > Increase the timeout from 5s to 30s.
+   explain this to me
+
+4. > Should I update the other 12 tests that use the same pattern?
+   yes, but in a separate PR
 ```
 
 ## Install
@@ -44,7 +63,16 @@ Annotate mode works in panes on remote Rex servers too. Selections inside progra
 
 ## Configure
 
-Every key and every canned response can be changed. Set a key to `false` to leave it unbound.
+Every key and every canned response can be changed. Set a key to `false` to leave it unbound. For example, to answer code reviews faster and drop the copy key:
+
+```lua
+require("annotate").setup{
+  keys = { mode = "alt+cmd+a", copy = false },
+  verdicts = { "looks good", "change this", "explain this to me", "out of scope", "add a test" },
+}
+```
+
+The defaults:
 
 ```lua
 require("annotate").setup{
