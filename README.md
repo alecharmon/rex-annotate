@@ -1,5 +1,7 @@
 # rex-annotate
 
+[![Demo: annotating a Claude Code reply in Rex](https://cap.so/api/video/og?videoId=ypt4jsdpmk0m7t9)](https://cap.so/s/ypt4jsdpmk0m7t9)
+
 Annotate terminal output in [Rex](https://www.superlogical.com/rex), then hand all your notes to a coding agent at once.
 
 Agents ask several things at once and bury decisions in long replies. With rex-annotate you answer each one in place: select the sentence, pick **yes** / **no** / **explain this to me**, or type your own note. Then send every answer back in a single paste.
