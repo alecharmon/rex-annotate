@@ -1,6 +1,6 @@
 # rex-annotate
 
-[![Demo: annotating a Claude Code reply in Rex](https://cap.so/api/video/og?videoId=ypt4jsdpmk0m7t9&v=3)](https://cap.so/s/ypt4jsdpmk0m7t9)
+[![Demo: annotating a Claude Code reply in Rex](https://cap.so/api/video/og?videoId=ypt4jsdpmk0m7t9&)](https://cap.so/s/ypt4jsdpmk0m7t9)
 
 Annotate terminal output in [Rex](https://www.superlogical.com/rex), then hand all your notes to a coding agent at once.
 
