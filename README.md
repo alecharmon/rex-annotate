@@ -2,7 +2,7 @@
 
 Annotate terminal output in [Rex](https://www.superlogical.com/rex), then hand all your notes to a coding agent at once.
 
-Select a sentence, press a key, answer **yes** / **no** or type a note. Do that as many times as you like, then paste every annotation into the agent's prompt as a single paste:
+Turn on annotate mode, select a sentence, and answer **yes** / **no** / **explain this to me**, or type your own note. Do that as many times as you like, then paste every annotation into the agent's prompt as one paste:
 
 ```
 Annotations on the output above:
@@ -17,7 +17,7 @@ Annotations on the output above:
 ## Install
 
 ```sh
-curl -o ~/.config/rex/annotate.lua https://raw.githubusercontent.com/OWNER/rex-annotate/main/annotate.lua
+curl -o ~/.config/rex/annotate.lua https://raw.githubusercontent.com/alecharmon/rex-annotate/main/annotate.lua
 echo 'require("annotate").setup()' >> ~/.config/rex/init.lua
 rex config reload
 ```
@@ -26,28 +26,37 @@ rex config reload
 
 | Key | Action |
 | --- | --- |
-| `cmd+shift+m` | Toggle annotate mode: every mouse selection asks for a note |
+| `cmd+shift+m` | Toggle annotate mode |
 | `cmd+shift+a` | Annotate the copied text |
 | `cmd+shift+enter` | Paste all annotations into the focused pane |
 | `cmd+shift+c` | Copy all annotations to the clipboard |
 | `cmd+shift+r` | Review the list, untick any to drop |
 
-**Annotate mode** (easiest): press `cmd+shift+m`. A narrow **ANNOTATE MODE** pane opens beside the current one and lists your pending annotations as you add them. Now just select text, in any pane: each selection opens the prompt. Press `cmd+shift+m` again, or close the pane, to stop.
+**Annotate mode:** press `cmd+shift+m`. An **ANNOTATE MODE** pane opens beside the current one and lists your annotations as you add them. Select text in any pane, and the prompt opens as soon as you let go. While the prompt is open, the pane shows the full selection. Press **Enter** or **Ctrl-C** in the pane, or `cmd+shift+m` again, to copy every annotation to the clipboard and close it.
 
-**One at a time:**
+**Without the mode:** copy some text with `cmd+c`, then press `cmd+shift+a`.
 
-1. Select text and copy it with `cmd+c`. If you turn on **Settings → Copy on Selection**, selecting is enough.
-2. Press `cmd+shift+a`, then pick an answer or type a note.
-3. Repeat, then press `cmd+shift+enter` in the agent's pane. The text is pasted but not sent, so you can edit it first. Pasting or copying empties the list.
+When you're done, press `cmd+shift+enter` in the agent's pane. The text is pasted but not sent, so you can edit it first. Pasting or copying empties the list.
 
 Every action is also in the command palette, under **Annotate**.
 
+Annotate mode works in panes on remote Rex servers too. Selections inside programs that handle the mouse themselves, such as Claude Code or vim, are picked up through their clipboard copy.
+
 ## Configure
+
+Every key and every canned response can be changed. Set a key to `false` to leave it unbound.
 
 ```lua
 require("annotate").setup{
-  keys = { mode = "cmd+shift+m", add = "cmd+shift+a", paste = "cmd+shift+enter", copy = "cmd+shift+c", review = "cmd+shift+r" },
-  verdicts = { "yes", "no", "not sure" },
+  keys = {
+    mode = "cmd+shift+m",
+    add = "cmd+shift+a",
+    paste = "cmd+shift+enter",
+    copy = "cmd+shift+c",
+    review = "cmd+shift+r",
+  },
+  verdicts = { "yes", "no", "explain this to me", "not sure" },
+  rex = nil, -- path to the rex binary, if it isn't found on its own
 }
 ```
 
@@ -59,9 +68,16 @@ Scripts can add annotations without the prompt:
 rex do annotate_add quote="tests passed" note="yes"
 ```
 
+## How it works
+
+Config actions can't hear Rex events, so annotate mode starts a small `rex do` watcher on the machine running your config. The watcher connects to the server that holds the focused pane and listens for selections there. The side pane is display-only: a raw `cat` the watcher draws into, so it runs on any host. When the pane exits, the watcher copies the list and stops.
+
 ## Limits
 
-- The clipboard is read on the machine running the Rex server, using `pbpaste`, `wl-paste` or `xclip`. With a remote server, use `rex do annotate_add quote=…` instead.
-- The prompt opens in the command palette, not next to the selection. Rex can't place it elsewhere.
-- The annotate-mode pane runs a `rex do` script, because config actions can't hear selection events. The pane also shows that the mode is on.
-- Annotations aren't highlighted in the terminal. Rex has no API for that yet.
+- The prompt opens in the command palette, not next to the selection. Rex can't place prompts anywhere else.
+- Annotated text isn't highlighted in the terminal. Rex has no API for that.
+- `cmd+shift+a` reads the clipboard with `pbpaste`, `wl-paste` or `xclip` on the machine running the Rex server.
+
+## License
+
+MIT
