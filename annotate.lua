@@ -18,7 +18,7 @@ M.defaults = {
     mode = "cmd+shift+m",       -- toggle annotate mode
     add = "cmd+shift+a",        -- annotate the copied text
     paste = "cmd+shift+enter",  -- paste all annotations into the focused pane
-    copy = "cmd+shift+c",       -- copy all annotations to the clipboard
+    copy = false,               -- copy all annotations to the clipboard
     review = "cmd+shift+r",     -- review / drop annotations
   },
   verdicts = { "yes", "no", "explain this to me", "not sure" },
