@@ -2,46 +2,94 @@
 --
 --   require("annotate").setup()            -- defaults below
 --   require("annotate").setup{
---     keys = { add = "alt+a", copy = false },  -- false leaves a key unbound
---     verdicts = { "yes", "no", "why?" },
+--     keys = { add = "alt+a", undo = "alt+z" }, -- false leaves a key unbound
+--     verdicts = { { label = "yes, do it", note = "yes" }, "looks good" },
+--     watch = false,                           -- no modal on selection
 --   }
 --
--- Select text, copy it (Cmd+C, or turn on Copy on Selection), press the add
--- key, then answer yes / no or type a note. Repeat. The paste key sends every
--- pending annotation into the focused pane as one paste; the copy key puts
--- them on the clipboard. Either one clears the list.
+-- Select text in any pane and a prompt asks for a response: yes, explain,
+-- no, change this, context. Its first row is the quote itself, which saves
+-- nothing, so a stray Enter can't. Each response opens a field for more
+-- words (Enter alone saves the bare response, except where the response
+-- needs text); text typed into the prompt is a note as typed. After a save
+-- a prompt offers the next step: review this pane's notes, paste them into
+-- it, or take the save back; Escape keeps annotating. Notes belong to the
+-- pane they came from: the paste key pastes the focused pane's notes into
+-- it, and Copy Notes puts them on the clipboard. Either one takes them off
+-- the list, and Restore Notes brings them back. Closing a pane drops its
+-- notes. With watch off, copy the text and press the add key.
 
 local M = {}
 
 M.defaults = {
   keys = {
-    mode = "cmd+shift+m",       -- toggle annotate mode
+    mode = "cmd+shift+m",       -- turn the selection prompt on or off
     add = "cmd+shift+a",        -- annotate the copied text
-    paste = "cmd+shift+enter",  -- paste all annotations into the focused pane
-    copy = false,               -- copy all annotations to the clipboard
-    review = "cmd+shift+r",     -- review / drop annotations
+    paste = "cmd+shift+enter",  -- paste the focused pane's notes into it
+    copy = false,               -- copy the focused pane's notes to the clipboard
+    review = "cmd+shift+r",     -- review / drop the focused pane's notes
+    undo = false,               -- restore what the last paste, copy or drop took
   },
-  verdicts = { "yes", "no", "explain this to me", "not sure" },
+  -- label: the row's words (default: note). placeholder: the hint in the
+  -- field that picking the row opens for more words. required: Enter on an
+  -- empty field goes back to the rows instead of saving the bare note.
+  verdicts = {
+    { label = "yes, do it", note = "yes", placeholder = "and… (optional)" },
+    { label = "explain / why?", note = "explain this to me", placeholder = "what's unclear, or why do you doubt it?" },
+    { label = "no, that's wrong", note = "no", placeholder = "what's actually true / what you meant" },
+    { label = "change this", note = "change this:", placeholder = "change it to… / drop… / prefer…", required = true },
+    { label = "context / FYI", note = "context:", placeholder = "what the agent should know", required = true },
+  },
+  watch = true, -- ask on every selection, from the moment the config loads
 }
 
 -- ponytail: a JSON file, not Lua state, so notes survive `rex config reload`.
 local DIR = os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")
 local STATE = DIR .. "/rex-annotate.json"
 
+-- { notes = [...], last = [...] }: last is what the latest paste, copy or
+-- drop took away, for annotate_undo. Older versions kept a bare notes array.
 local function load()
   local f = io.open(STATE)
-  if not f then return {} end
-  local items = rex.json.decode(f:read("*a")) or {}
+  if not f then return { notes = {}, last = {} } end
+  local s = rex.json.decode(f:read("*a")) or {}
   f:close()
-  return items
+  if s.notes == nil then return { notes = s, last = {} } end
+  return { notes = s.notes, last = s.last or {} }
 end
 
-local function save(items)
+-- encode turns an empty table into {}, keep the lists arrays
+local function list_json(items) return #items == 0 and "[]" or rex.json.encode(items) end
+
+local function save(s)
   rex.exec({ "mkdir", "-p", DIR })
   local f = assert(io.open(STATE, "w"))
-  -- encode turns an empty table into {}, keep it an array
-  f:write(#items == 0 and "[]" or rex.json.encode(items))
+  f:write('{"notes":', list_json(s.notes), ',"last":', list_json(s.last), "}")
   f:close()
+end
+
+-- Drops the notes of closed panes (gone: a set of block ids), pending and
+-- restorable alike. They don't go to the restore slot: no pane is left to
+-- reach them. Notes with no pane stay. Returns the new state and whether
+-- anything went.
+local function drop_panes(s, gone)
+  local function keep(list)
+    local out = {}
+    for _, n in ipairs(list) do
+      if not (n.block_id and gone[n.block_id]) then out[#out + 1] = n end
+    end
+    return out
+  end
+  local t = { notes = keep(s.notes), last = keep(s.last) }
+  return t, #t.notes ~= #s.notes or #t.last ~= #s.last
+end
+
+-- The watcher calls this when Rex reports a pane closed. A second report of
+-- the same close changes nothing.
+function M.forget(block_id)
+  local s, changed = drop_panes(load(), { [block_id] = true })
+  if changed then save(s) end
+  return changed
 end
 
 -- ponytail: clipboard runs where the Rex server runs, so this is local-server
@@ -58,65 +106,47 @@ end
 
 local function trim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
 
--- Annotate mode: config actions can't hear events, so a `rex do` watcher runs
--- on this machine (where the actions and the list live), connected to the
--- server that holds the pane, local or remote. The side pane is a dumb display:
--- a raw `cat` the watcher writes into, so it runs on any host. Ctrl-C ends the
--- cat; the watcher sees it exit, copies the list, and stops.
-local LABEL = "annotate"
--- Enter is the interrupt key and Ctrl-C the quit key: either ends cat.
--- Output keeps \n -> \r\n, so the watcher never sends a bare \r (= Enter).
-local DISPLAY = { "/bin/sh", "-c", "stty raw -echo isig opost onlcr intr '^M' quit '^C'; exec cat" }
+-- The selection watcher: config actions can't hear events, so a `rex do`
+-- script runs on this machine (where the actions and the list live) and asks
+-- annotate_add on every selection. There is no pane: the pidfile is the only
+-- trace. A watcher that finds the pidfile gone, or naming another process,
+-- stops: that is how the mode key stops it, and two that started at once
+-- settle on the last one to write it.
+local PIDFILE = DIR .. "/rex-annotate-watch.pid"
+-- this file, for the watcher to load M.forget from
+local MODULE = (debug.getinfo(1, "S").source or ""):gsub("^@", "")
+local MARK = "rex-annotate watcher" -- in the script text, so ps shows it
 local WATCHER = [==[
--- started by the server there's no REX_BLOCK, so block calls name the session
-local STATE, HINT, PANEL, SESSION, REX = %q, %q, %q, %q, %q
+-- rex-annotate watcher
+local PIDFILE, REX, MODULE = %q, %q, %q
 local T = "com.superlogical.terminal"
-local last, current, shown
-local function show(s)
-  -- written as input: a \r would be Enter, which closes the pane
-  return rex.block.call(T, "write", { session_id = SESSION, block_id = PANEL, data = (s:gsub("\r", "")) })
+local A = dofile(MODULE)
+local me = rex.exec({ "sh", "-c", "echo $PPID" }).stdout:gsub("%%s", "")
+local function owner()
+  local f = io.open(PIDFILE)
+  if not f then return nil end
+  local pid = f:read("*l")
+  f:close()
+  return pid
 end
-local function finish()
-  rex.exec({ REX, "do", "annotate_copy" })
-  rex.stop(0)
-end
-local function render(force)
-  local f = io.open(STATE)
-  local raw = f and f:read("*a") or "[]"
-  if f then f:close() end
-  if raw == last and not force then return end
-  last = raw
-  local items = rex.json.decode(raw) or {}
-  local out = { "\27[2J\27[H\27[1;30;43m ● ANNOTATE MODE \27[0m\n",
-    "\27[2mselect text anywhere to annotate\n" .. HINT .. "\27[0m\n\n",
-    #items .. " pending\n\n" }
-  if current then -- the selection the prompt is asking about, in full
-    out[#out + 1] = "\27[1;33mnow annotating:\27[0m\n> " .. current:gsub("\n", "\n> ") .. "\n\n"
-  end
-  for i, it in ipairs(items) do
-    local quote = it.quote:gsub("\n", "\n   > ")
-    out[#out + 1] = ("%%d. \27[2m> %%s\27[0m\n   \27[1m%%s\27[0m\n\n"):format(i, quote, it.note)
-  end
-  local ok, err = show(table.concat(out))
-  if not ok then
-    if not shown then error("annotate: can't draw the pane: " .. tostring(err)) end
-    finish() -- the pane is gone
-  end
-  shown = true
-end
-rex.session.attach{ session_id = SESSION }
-rex.sleep(0.5) -- let the display set its terminal to raw first
-render(true)
-rex.every(0.5, render) -- ponytail: poll the file; paste/copy/review change it too
-rex.on("terminal.child_exited", function(ctx)
-  if ctx.block_id == PANEL then finish() end
+local f = assert(io.open(PIDFILE, "w"))
+f:write(me, "\n")
+f:close()
+-- stopped (pidfile gone) or replaced (it names another watcher)
+rex.every(2, function()
+  if owner() ~= me then rex.stop(0) end
 end)
 -- Rex's own mouse selection sends selection_copied. TUIs that handle the
 -- mouse themselves (Claude Code, vim, …) copy with OSC 52: clipboard_written.
-local prev, prev_at = nil, 0
+-- Claude Code copies on release unless auto-copy is off in its /config.
+-- The text is read here, at once: a large copy is kept only a minute or so.
+-- annotate_add then runs without waiting, so a newer selection kills the
+-- one still asking, which closes its prompt (Rex ends a prompt whose action
+-- stopped waiting); a note it already saved stays saved.
+local prev, prev_at, open = nil, 0, nil
 local function on_copy(method)
   return function(ctx, ev)
-    if ctx.block_id == PANEL then return end
+    if owner() ~= me then return end
     local text = ev.text
     if not text and ev.id then -- large copies come in two steps
       local r = rex.block.call(T, method, { session_id = ctx.session_id, block_id = ctx.block_id, id = ev.id, max_bytes = 983040 })
@@ -126,16 +156,49 @@ local function on_copy(method)
     -- some programs copy the same text twice in a row
     if text == prev and os.time() - prev_at <= 1 then return end
     prev, prev_at = text, os.time()
-    current = text
-    render(true)
-    rex.exec({ REX, "do", "annotate_add", "quote=" .. text }) -- runs on this machine
-    current = nil
-    render(true)
+    if open and open:running() then open:kill() end
+    -- runs on this machine; -s lets the action reach the pane's session
+    local argv = { REX, "do" }
+    if ctx.session_id then argv[#argv + 1] = "-s"; argv[#argv + 1] = ctx.session_id end
+    for _, a in ipairs({ "annotate_add", "quote=" .. text,
+      "session_id=" .. tostring(ctx.session_id or ""), "block_id=" .. tostring(ctx.block_id or "") }) do
+      argv[#argv + 1] = a
+    end
+    open = rex.exec.start(argv)
   end
 end
 rex.on("terminal.selection_copied", on_copy("blob_read"))
 rex.on("terminal.clipboard_written", on_copy("clipboard_read"))
+-- A closed pane's notes go at once. One close can be reported twice, and a
+-- closed window, floating layer or session reports each of its panes.
+rex.on("block_closed", function(_, ev)
+  if owner() ~= me or not ev.block_id then return end
+  A.forget(ev.block_id)
+end)
 ]==]
+
+local function read_pid()
+  local f = io.open(PIDFILE)
+  if not f then return nil end
+  local pid = f:read("*l")
+  f:close()
+  return pid
+end
+
+-- The pid in the pidfile, when that process is still a watcher.
+local function watcher_pid()
+  local pid = read_pid()
+  if not (pid and pid:match("^%d+$")) then return nil end
+  local r = rex.exec({ "ps", "-o", "command=", "-p", pid })
+  if r and r.ok and r.stdout:find(MARK, 1, true) then return pid end
+end
+
+local function stop_watcher()
+  local pid = watcher_pid()
+  os.remove(PIDFILE)
+  if pid then rex.exec({ "kill", pid }) end
+  return pid ~= nil
+end
 
 -- The server's PATH is minimal on macOS, so also try the app's own copy.
 local function rex_bin(override)
@@ -147,13 +210,6 @@ local function rex_bin(override)
   error("annotate: can't find the rex binary, set setup{ rex = \"/path/to/rex\" }")
 end
 
-local function find_panel()
-  local r = rex.session.list_blocks{}
-  for _, b in ipairs(r and r.blocks or {}) do
-    if b.label == LABEL then return b.block_id end
-  end
-end
-
 -- One annotation per block: the quoted text, then the verdict.
 function M.format(items)
   local out = {}
@@ -163,9 +219,158 @@ function M.format(items)
   return "Annotations on the output above:\n\n" .. table.concat(out, "\n\n") .. "\n"
 end
 
--- palette rows are one line: fold whitespace, let the palette clip
+-- palette rows are one line: fold whitespace. Cut whole characters only.
 local function short(s) return (s:gsub("%s+", " ")) end
-local function preview(s) s = short(s) return #s > 40 and s:sub(1, 39) .. "…" or s end
+local function clip(s, max)
+  s = short(s)
+  if #s <= max then return s end
+  local n = max
+  while n > 1 and (s:byte(n + 1) or 0) >= 0x80 and s:byte(n + 1) < 0xC0 do n = n - 1 end
+  return s:sub(1, n) .. "…"
+end
+local TERMINAL = "com.superlogical.terminal"
+
+-- A drag that crosses a pane border or a tool row's gutter (Claude Code's ⎿)
+-- mixes two places. A drawn table or tree has corners and rules too, so │
+-- beside them is content. Same test as the agent-skills annotate mod.
+function M.garbled(s)
+  if s:find("⎿", 1, true) then return true end
+  if not s:find("│", 1, true) then return false end
+  for _, c in ipairs({ "─", "┌", "┐", "└", "┘", "├", "┤", "┬", "┴", "┼", "╭", "╮", "╯", "╰" }) do
+    if s:find(c, 1, true) then return false end
+  end
+  return true
+end
+
+-- A type's note plus what the person added: "no — revert that", and after a
+-- note that ends in a colon, "change this: drop it".
+function M.join(note, text)
+  text = trim(text or "")
+  if text == "" then return note end
+  return note .. (note:match(":$") and " " or " — ") .. text
+end
+
+-- Adds a note; one on the same quote from the same block replaces the
+-- earlier one where it stands. Returns the note it replaced, if any.
+function M.upsert(notes, it)
+  if it.block_id then
+    for i, n in ipairs(notes) do
+      if n.quote == it.quote and n.block_id == it.block_id then
+        notes[i] = it
+        return n
+      end
+    end
+  end
+  notes[#notes + 1] = it
+end
+
+-- verdicts may be plain strings or { note, label, placeholder, required }.
+-- An older config's `key` is ignored.
+local function verdict_rows(verdicts)
+  local rows = {}
+  for i, v in ipairs(verdicts) do
+    if type(v) == "string" then v = { note = v } end
+    rows[i] = { id = "v" .. i, note = v.note, label = v.label or v.note, placeholder = v.placeholder,
+      required = v.required == true }
+  end
+  return rows
+end
+
+local function nonempty(s) if s and s ~= "" then return s end end
+local function count_notes(n) return n == 1 and "1 note" or (n .. " notes") end
+local function same(a, b) return a.quote == b.quote and a.block_id == b.block_id and a.at == b.at end
+
+-- Notes belong to the pane they came from. Splits notes into the pane's and
+-- the rest, in order. loose: notes with no pane (a scripted annotate_add
+-- without block_id) count as the pane's too; review and copy take them, so
+-- they can be reached, while paste and the counts leave them out.
+local function of_pane(notes, block_id, loose)
+  local mine, rest = {}, {}
+  for _, n in ipairs(notes) do
+    if (block_id and n.block_id == block_id) or (loose and n.block_id == nil) then
+      mine[#mine + 1] = n
+    else
+      rest[#rest + 1] = n
+    end
+  end
+  return mine, rest
+end
+
+-- An action can reach only the session it runs in. For another, attach for
+-- the length of fn (detaching from the action's own session would cut it
+-- off). Returns fn's results, or nil and the reason when attaching fails.
+local function in_session(ctx, session_id, fn)
+  if not session_id or session_id == ctx.session_id then return fn() end
+  local ok, err = rex.call("session.attach", { session_id = session_id })
+  if not ok then return nil, err end
+  local r = { pcall(fn) }
+  rex.call("session.detach", { session_id = session_id })
+  if not r[1] then error(r[2], 0) end
+  return (unpack or table.unpack)(r, 2)
+end
+
+-- The pane's title, to name it in a row; nil when unknown.
+local function pane_name(ctx, target)
+  if not target.block_id then return nil end
+  local t = in_session(ctx, target.session_id, function()
+    local ok, r = pcall(rex.block.call, TERMINAL, "title", { session_id = target.session_id, block_id = target.block_id })
+    return ok and type(r) == "table" and r.title
+  end)
+  if t and t:match("%S") then return clip(t, 40) end
+end
+
+-- Whether the pane's program has bracketed paste on. Without it each
+-- newline of a paste is Enter, which would send the notes line by line.
+-- Unknown counts as off.
+local function bracketed(ctx, target)
+  return in_session(ctx, target.session_id, function()
+    local ok, r = pcall(rex.block.call, TERMINAL, "modes", { session_id = target.session_id, block_id = target.block_id })
+    for _, m in ipairs(ok and type(r) == "table" and r.modes or {}) do
+      if m.name == "bracketed_paste" or (m.number == 2004 and not m.ansi) then return m.set == true end
+    end
+    return false
+  end) == true
+end
+
+-- The block ids a session lists, or nil when it can't be read: a destroyed
+-- session looks the same as one on another server, so nothing is dropped
+-- on a guess.
+local function live_blocks(ctx, session_id)
+  return in_session(ctx, session_id, function()
+    local r = rex.session.list_blocks{ session_id = session_id }
+    if not (r and r.blocks) then return nil end
+    local set = {}
+    for _, b in ipairs(r.blocks) do if b.block_id then set[b.block_id] = true end end
+    return set
+  end)
+end
+
+-- Loads the notes after dropping those of panes that closed while no
+-- watcher heard it: a note whose session is listed without its pane.
+local function sweep(ctx)
+  local s = load()
+  local sessions = {}
+  for _, list in ipairs({ s.notes, s.last }) do
+    for _, n in ipairs(list) do
+      if n.block_id and n.session_id then sessions[n.session_id] = true end
+    end
+  end
+  local gone = {}
+  for sid in pairs(sessions) do
+    local ok, live = pcall(live_blocks, ctx, sid)
+    if ok and live then
+      for _, list in ipairs({ s.notes, s.last }) do
+        for _, n in ipairs(list) do
+          if n.session_id == sid and n.block_id and not live[n.block_id] then gone[n.block_id] = true end
+        end
+      end
+    end
+  end
+  if next(gone) == nil then return s end
+  local t = drop_panes(s, gone)
+  save(t)
+  return t
+end
 
 function M.setup(opts)
   opts = opts or {}
@@ -174,33 +379,192 @@ function M.setup(opts)
     keys[name] = key
     if opts.keys and opts.keys[name] ~= nil then keys[name] = opts.keys[name] end
   end
-  local verdicts = opts.verdicts or M.defaults.verdicts
-  -- Ask for a note on one quote. nil means the person cancelled.
-  local function ask(quote)
-    local picked = rex.ui.pick{
-      -- the title sits in the field, so keep it short; the quote is in
-      -- the placeholder (gone once you type) and in full in the pane
-      title = "Annotate",
-      placeholder = "“" .. preview(quote) .. "” — pick or type a note",
-      items = verdicts,
-      allow_other = true,
-    }
-    if picked == nil then return nil end
-    return type(picked) == "table" and picked.text or picked
+  local rows = verdict_rows(opts.verdicts or M.defaults.verdicts)
+  local SKIP, EDIT, PASTE, REVIEW, TAKE_BACK = "skip", "edit", "paste", "review", "take_back"
+  local by_id = {}
+  for _, r in ipairs(rows) do by_id[r.id] = r end
+
+  -- The list operations. Actions and palette rows both call these directly:
+  -- an action run by rex.invoke can't prompt.
+
+  -- Takes some notes off the list; they stay in `last` for Restore Notes.
+  local function take(taken, rest)
+    save({ notes = rest, last = taken })
   end
 
-  local function add(quote, note)
-    local items = load()
-    items[#items + 1] = { quote = quote, note = note }
-    save(items)
-    return #items
+  -- Pastes the notes taken from pane `from` (default: the target) into
+  -- target { session_id, block_id }. Returns how many it pasted. Refuses,
+  -- keeping the notes, when the target has bracketed paste off.
+  local function paste_into(ctx, target, from)
+    local s = sweep(ctx)
+    local mine, rest = of_pane(s.notes, from or target.block_id)
+    if #mine == 0 then return 0 end
+    if not bracketed(ctx, target) then
+      error("annotate: nothing pasted: " .. (pane_name(ctx, target) or "the pane")
+        .. " has bracketed paste off, so each line would be sent. Annotate: Copy Notes still works", 0)
+    end
+    -- a blank line first, so it doesn't run on from text already there
+    local _, err = in_session(ctx, target.session_id, function()
+      return rex.call("block.event", {
+        session_id = target.session_id,
+        block_id = target.block_id,
+        event = { type = "paste", payload = { text = "\n\n" .. M.format(mine) } },
+      })
+    end)
+    if err then error(err) end
+    take(mine, rest)
+    return #mine
+  end
+
+  -- One pane's notes (and notes with no pane), all ticked; untick to drop.
+  -- Returns kept, dropped; nil when cancelled or empty.
+  local function review(ctx, block_id)
+    local s = sweep(ctx)
+    local mine = of_pane(s.notes, block_id, true)
+    if #mine == 0 then return end
+    local list = {}
+    for i, it in ipairs(mine) do
+      list[i] = { id = tostring(i), title = short(it.note), subtitle = short(it.quote), selected = true }
+    end
+    local keep = rex.ui.pick{ title = "Keep these annotations", items = list, multiple = true, confirm = "Keep" }
+    if keep == nil then return end
+    local is_kept, dropped = {}, {}
+    for _, id in ipairs(keep) do is_kept[mine[tonumber(id)]] = true end
+    for _, it in ipairs(mine) do
+      if not is_kept[it] then dropped[#dropped + 1] = it; is_kept[it] = false end
+    end
+    local notes = {}
+    for _, it in ipairs(s.notes) do
+      if is_kept[it] ~= false then notes[#notes + 1] = it end
+    end
+    save({ notes = notes, last = #dropped > 0 and dropped or s.last })
+    return #mine - #dropped, #dropped
+  end
+
+  -- Brings back what the last paste, copy or drop took. Returns the count
+  -- and how many came back; nil when there was nothing.
+  local function restore(ctx)
+    local s = sweep(ctx)
+    if #s.last == 0 then return end
+    -- they go back in front; a note taken since on the same quote wins
+    local notes = {}
+    for _, it in ipairs(s.last) do notes[#notes + 1] = it end
+    for _, it in ipairs(s.notes) do M.upsert(notes, it) end
+    save({ notes = notes, last = {} })
+    return #notes, #s.last
+  end
+
+  -- Takes back one save: the note it replaced returns, or it goes.
+  local function unsave(it, old)
+    local s = load()
+    for i, n in ipairs(s.notes) do
+      if same(n, it) then
+        if old then s.notes[i] = old else table.remove(s.notes, i) end
+        save(s)
+        return
+      end
+    end
+  end
+
+  -- src: where the quote came from, { session_id, block_id }
+  local function add(quote, note, src)
+    local s = load()
+    local it = { quote = quote, note = note,
+      session_id = nonempty(src.session_id), block_id = nonempty(src.block_id),
+      at = os.date("!%Y-%m-%dT%H:%M:%SZ") }
+    local old = M.upsert(s.notes, it)
+    save(s)
+    return it, old, #of_pane(s.notes, it.block_id, not it.block_id)
+  end
+
+  -- Ask for a note on one quote. The first row is the quote itself and
+  -- saves nothing: the palette always highlights the first row, so a stray
+  -- Enter lands there. The response types follow, then `edit the quote`
+  -- when the selection looks garbled. Every type opens a field for more
+  -- words; Escape there comes back here, and so does Enter on an empty
+  -- field for a type that needs text. Typed text is a note of its own, as
+  -- typed. Returns the quote (maybe edited) and the note; nil when skipped.
+  local function ask(quote, src)
+    while true do
+      local n = #of_pane(load().notes, src.block_id)
+      local flagged = M.garbled(quote)
+      local items = { { id = SKIP, title = (flagged and "⚠ " or "") .. "“" .. clip(quote, 40) .. "”",
+        subtitle = "skip: save nothing" } }
+      for _, r in ipairs(rows) do items[#items + 1] = { id = r.id, title = r.label, subtitle = r.placeholder } end
+      if flagged then
+        items[#items + 1] = { id = EDIT, title = "edit the quote", icon = "document",
+          subtitle = "⚠ it may cross a pane border or a tool row's gutter" }
+      end
+      local picked = rex.ui.pick{
+        title = "Annotate" .. (n > 0 and (" · " .. n .. " noted here") or ""),
+        placeholder = "pick a response, or type a note",
+        items = items,
+        allow_other = true,
+      }
+      if picked == nil then return nil end
+      local id, text = picked, nil
+      if type(picked) == "table" then id, text = picked.id or (picked.ids and picked.ids[1]), picked.text end
+      if text then
+        if trim(text) ~= "" then return quote, trim(text) end -- nothing typed asks again
+      elseif id == SKIP then
+        return nil
+      elseif id == EDIT then
+        local q = rex.ui.input{ title = "Edit the quote", value = quote, confirm = "Use" }
+        if q and trim(q) ~= "" then quote = trim(q) end
+      elseif by_id[id] then
+        local r = by_id[id]
+        local more = rex.ui.input{ title = r.label .. " — “" .. clip(quote, 40) .. "”",
+          placeholder = r.placeholder or "more words (optional)", confirm = "Save" }
+        -- empty Enter: the bare type, unless it needs text
+        if more ~= nil and not (r.required and trim(more) == "") then return quote, M.join(r.note, more) end
+      end
+    end
+  end
+
+  -- After a save: what was saved, and the next step for the quote's pane.
+  -- Review comes first because the palette highlights the first row and
+  -- Enter picks it: review only shows the list, where a paste writes into
+  -- the agent's pane. Escape closes it to keep annotating. Returns "again"
+  -- when the save was taken back, to answer the same quote again.
+  local function hub(ctx, it, old, target)
+    while true do
+      local s = load()
+      local n = #of_pane(s.notes, target.block_id)
+      local r = #of_pane(s.notes, target.block_id, true)
+      local present = false
+      for _, x in ipairs(s.notes) do present = present or same(x, it) end
+      local items = {}
+      if r > 0 then
+        items[#items + 1] = { id = REVIEW, icon = "document", title = "review " .. count_notes(r),
+          subtitle = "untick to drop · then back here" }
+      end
+      if n > 0 and target.block_id then
+        local name = pane_name(ctx, target)
+        items[#items + 1] = { id = PASTE, icon = "terminal",
+          title = "paste " .. count_notes(n) .. " into " .. (name and ("“" .. name .. "”") or "this pane"),
+          subtitle = "the pane you selected from · after a blank line, not sent" }
+      end
+      if present then
+        items[#items + 1] = { id = TAKE_BACK, icon = "clock", title = "take back",
+          subtitle = (old and "put back the earlier note" or "take this note back") .. " and answer this quote again" }
+      end
+      if #items == 0 then return end
+      local picked = rex.ui.pick{
+        title = (old and "Replaced: " or "Saved: ") .. clip(it.note, 60) .. " · " .. n .. " noted",
+        items = items,
+      }
+      if picked == PASTE then paste_into(ctx, target); return end
+      if picked == TAKE_BACK then unsave(it, old); return "again" end
+      if picked ~= REVIEW then return end -- Escape, or no app
+      review(ctx, target.block_id)
+    end
   end
 
   rex.action{
     name = "annotate_add",
     title = "Annotate: Add Note to Copied Text",
     category = "Annotate",
-    args = { quote = "string?", note = "string?" },
+    args = { quote = "string?", note = "string?", session_id = "string?", block_id = "string?" },
     run = function(ctx, args)
       local quote = args.quote
       if not quote then
@@ -212,106 +576,109 @@ function M.setup(opts)
         rex.log("warn", "annotate: clipboard is empty, copy a selection first")
         return
       end
+      -- the watcher names the selection's pane; the add key, the focused one
+      local src = args.quote and { session_id = args.session_id, block_id = args.block_id }
+        or { session_id = args.session_id or ctx.session_id, block_id = args.block_id or ctx.block_id }
+      src = { session_id = nonempty(src.session_id), block_id = nonempty(src.block_id) }
 
-      local note = args.note or ask(quote)
-      if note == nil then return end
-      return { count = add(quote, note) }
+      if args.note then
+        local _, old, count = add(quote, args.note, src)
+        return { count = count, replaced = old ~= nil }
+      end
+      sweep(ctx)
+      while true do
+        local q, note = ask(quote, src)
+        if note == nil then return end
+        quote = q
+        local it, old, count = add(quote, note, src)
+        if hub(ctx, it, old, src) ~= "again" then return { count = count, replaced = old ~= nil } end
+      end
     end,
   }
 
   rex.action{
     name = "annotate_paste",
     title = "Annotate: Paste Notes into Pane",
+    description = "Pastes the notes taken from this pane into it, unsent. from: take another pane's notes.",
     category = "Annotate",
-    run = function(ctx)
-      local items = load()
-      if #items == 0 then return end
-      local _, err = rex.call("block.event", {
-        session_id = ctx.session_id,
-        block_id = ctx.block_id,
-        event = { type = "paste", payload = { text = M.format(items) } },
-      })
-      if err then error(err) end
-      save({})
-      return { count = #items }
+    args = { from = "string?" }, -- the block the notes came from (default: this one)
+    run = function(ctx, args)
+      local n = paste_into(ctx, ctx, args and nonempty(args.from))
+      if n > 0 then return { count = n } end
     end,
   }
 
   rex.action{
     name = "annotate_copy",
     title = "Annotate: Copy Notes",
+    description = "Copies the notes taken from this pane to the clipboard.",
     category = "Annotate",
-    run = function()
-      local items = load()
-      if #items == 0 then return end
-      if not first_ok(WRITERS, { stdin = M.format(items) }) then
+    run = function(ctx)
+      local s = sweep(ctx)
+      local mine, rest = of_pane(s.notes, ctx.block_id, true)
+      if #mine == 0 then return end
+      if not first_ok(WRITERS, { stdin = M.format(mine) }) then
         error("annotate: no clipboard tool found")
       end
-      save({})
-      return { count = #items }
+      take(mine, rest)
+      return { count = #mine }
     end,
   }
 
   rex.action{
     name = "annotate_review",
     title = "Annotate: Review / Remove Notes",
+    description = "Lists the notes taken from this pane; untick to drop.",
     category = "Annotate",
-    run = function()
-      local items = load()
-      if #items == 0 then return end
-      local list = {}
-      for i, it in ipairs(items) do
-        list[i] = { id = tostring(i), title = short(it.note), subtitle = short(it.quote), selected = true }
-      end
-      local keep = rex.ui.pick{ title = "Keep these annotations", items = list, multiple = true, confirm = "Keep" }
-      if keep == nil then return end
-      local kept = {}
-      for _, id in ipairs(keep) do kept[#kept + 1] = items[tonumber(id)] end
-      save(kept)
-      return { count = #kept }
+    run = function(ctx)
+      local kept, dropped = review(ctx, ctx.block_id)
+      if kept then return { count = kept, dropped = dropped } end
     end,
   }
 
+  -- The id stays annotate_undo, so existing key bindings keep working.
   rex.action{
-    name = "annotate_mode",
-    title = "Annotate: Toggle Annotate Mode",
-    description = "While on, every mouse selection asks for a note.",
+    name = "annotate_undo",
+    title = "Annotate: Restore Notes",
+    description = "Brings back the notes the last paste, copy or review drop took. Pasted text stays where it was pasted.",
     category = "Annotate",
     run = function(ctx)
-      local panel = find_panel()
-      if panel then
-        -- Ctrl-C ends the script, and the pane closes with it.
-        rex.block.call("com.superlogical.terminal", "write", { block_id = panel, data = "\3" })
-        return { mode = "off" }
-      end
-      local hint = {}
-      for _, k in ipairs({ { "paste", "paste" }, { "review", "review" }, { "mode", "stop" } }) do
-        if keys[k[1]] then hint[#hint + 1] = keys[k[1]] .. " " .. k[2] end
-      end
-      hint[#hint + 1] = "enter copy & stop"
-      hint = table.concat(hint, " · ")
-      local split, err = rex.session.new_split{
-        anchor_id = ctx.block_id,
-        direction = "horizontal",
-        side = "after",
-        ratio = 0.72,
-        layout = { block = {
-          flavor = "com.superlogical.terminal.shell",
-          label = LABEL,
-          options = { shell = "none", command = DISPLAY },
-        } },
-      }
-      if err then error(err) end
-      local bin = rex_bin(opts.rex)
-      local argv = { bin }
-      if ctx.server then argv[#argv + 1] = "-S"; argv[#argv + 1] = ctx.server end
-      for _, a in ipairs({ "do", "--all", "-e", WATCHER:format(STATE, hint, split.block_ids[1], ctx.session_id, bin) }) do
-        argv[#argv + 1] = a
-      end
-      assert(rex.exec.start(argv, { detach = true }))
+      local count, restored = restore(ctx)
+      if count then return { count = count, restored = restored } end
+    end,
+  }
+
+  local function start_watcher(server)
+    local bin = rex_bin(opts.rex)
+    local argv = { bin }
+    if server then argv[#argv + 1] = "-S"; argv[#argv + 1] = server end
+    for _, a in ipairs({ "do", "--all", "-e", WATCHER:format(PIDFILE, bin, MODULE) }) do
+      argv[#argv + 1] = a
+    end
+    rex.exec({ "mkdir", "-p", DIR })
+    assert(rex.exec.start(argv, { detach = true }))
+  end
+
+  rex.action{
+    name = "annotate_mode",
+    title = "Annotate: Toggle Prompt on Selection",
+    description = "While on, every selection asks for a note.",
+    category = "Annotate",
+    run = function(ctx)
+      if stop_watcher() then return { mode = "off" } end
+      start_watcher(ctx.server)
       return { mode = "on", server = ctx.server }
     end,
   }
+
+  -- On by default. A config load starts one only when none is running: a
+  -- reload keeps the one it has (it only calls annotate_add, which the reload
+  -- does refresh), and `rex config check`, which also runs this, can't stop
+  -- a working one. The mode key twice restarts it.
+  if opts.watch ~= false and not watcher_pid() then
+    local ok, err = pcall(start_watcher)
+    if not ok then rex.log("warn", "annotate: selection watcher not started: " .. tostring(err)) end
+  end
 
   for name, key in pairs(keys) do
     if key then rex.bind(key, "annotate_" .. name) end
