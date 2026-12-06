@@ -22,6 +22,7 @@ M.defaults = {
     review = "cmd+shift+r",     -- review / drop annotations
   },
   verdicts = { "yes", "no", "explain this to me", "not sure" },
+  paste_on_stop = false, -- stopping with the mode key also pastes into the focused pane
 }
 
 -- ponytail: a JSON file, not Lua state, so notes survive `rex config reload`.
@@ -219,22 +220,24 @@ function M.setup(opts)
     end,
   }
 
+  local function paste(ctx)
+    local items = load()
+    if #items == 0 then return end
+    local _, err = rex.call("block.event", {
+      session_id = ctx.session_id,
+      block_id = ctx.block_id,
+      event = { type = "paste", payload = { text = M.format(items) } },
+    })
+    if err then error(err) end
+    save({})
+    return { count = #items }
+  end
+
   rex.action{
     name = "annotate_paste",
     title = "Annotate: Paste Notes into Pane",
     category = "Annotate",
-    run = function(ctx)
-      local items = load()
-      if #items == 0 then return end
-      local _, err = rex.call("block.event", {
-        session_id = ctx.session_id,
-        block_id = ctx.block_id,
-        event = { type = "paste", payload = { text = M.format(items) } },
-      })
-      if err then error(err) end
-      save({})
-      return { count = #items }
-    end,
+    run = paste,
   }
 
   rex.action{
@@ -280,6 +283,13 @@ function M.setup(opts)
     run = function(ctx)
       local panel = find_panel()
       if panel then
+        if opts.paste_on_stop and ctx.block_id ~= panel then
+          local items = load()
+          if #items > 0 then
+            first_ok(WRITERS, { stdin = M.format(items) })
+            paste(ctx) -- empties the list, so the watcher's copy on exit is a no-op
+          end
+        end
         -- Ctrl-C ends the script, and the pane closes with it.
         rex.block.call("com.superlogical.terminal", "write", { block_id = panel, data = "\3" })
         return { mode = "off" }

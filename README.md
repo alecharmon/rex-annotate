@@ -86,6 +86,7 @@ require("annotate").setup{
     review = "cmd+shift+r",
   },
   verdicts = { "yes", "no", "explain this to me", "not sure" },
+  paste_on_stop = false, -- stopping with the mode key also pastes into the focused pane
   rex = nil, -- path to the rex binary, if it isn't found on its own
 }
 ```
